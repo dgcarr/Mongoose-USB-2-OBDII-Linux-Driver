@@ -4,8 +4,8 @@
 namespace mongoose {
 namespace {
 Bytes can_table_filter(const PASSTHRU_MSG &mask, const PASSTHRU_MSG &pattern, uint32_t channel_flags,
-                       uint8_t table, uint8_t type) {
-    if (mask.ProtocolID != CAN || pattern.ProtocolID != CAN)
+                       uint8_t table, uint8_t type, uint32_t expected_protocol) {
+    if (mask.ProtocolID != expected_protocol || pattern.ProtocolID != expected_protocol)
         throw Error(ERR_MSG_PROTOCOL_ID, "filter protocol must match CAN channel");
     if ((mask.TxFlags | pattern.TxFlags) & ~static_cast<uint32_t>(CAN_29BIT_ID))
         throw Error(ERR_INVALID_FLAGS, "unsupported CAN filter flags");
@@ -23,14 +23,16 @@ Bytes can_table_filter(const PASSTHRU_MSG &mask, const PASSTHRU_MSG &pattern, ui
     return payload;
 }
 }
-Bytes can_pass_filter(const PASSTHRU_MSG &mask, const PASSTHRU_MSG &pattern, uint32_t channel_flags) {
-    return can_table_filter(mask, pattern, channel_flags, table_pass, 1);
+Bytes can_pass_filter(const PASSTHRU_MSG &mask, const PASSTHRU_MSG &pattern, uint32_t channel_flags,
+                      uint32_t expected_protocol) {
+    return can_table_filter(mask, pattern, channel_flags, table_pass, 1, expected_protocol);
 }
-Bytes can_block_filter(const PASSTHRU_MSG &mask, const PASSTHRU_MSG &pattern, uint32_t channel_flags) {
-    return can_table_filter(mask, pattern, channel_flags, table_block, 2);
+Bytes can_block_filter(const PASSTHRU_MSG &mask, const PASSTHRU_MSG &pattern, uint32_t channel_flags,
+                       uint32_t expected_protocol) {
+    return can_table_filter(mask, pattern, channel_flags, table_block, 2, expected_protocol);
 }
-Bytes can_transmit(const PASSTHRU_MSG &message, uint32_t timeout_ms) {
-    if (message.ProtocolID != CAN)
+Bytes can_transmit(const PASSTHRU_MSG &message, uint32_t timeout_ms, uint32_t expected_protocol) {
+    if (message.ProtocolID != expected_protocol)
         throw Error(ERR_MSG_PROTOCOL_ID, "message protocol must match CAN channel");
     // Each message states its own identifier width; unlike filters, transmits need not match
     // the channel's ConnectFlags. TxFlags is used verbatim, since 0 is itself the valid,
@@ -54,10 +56,10 @@ Bytes can_transmit(const PASSTHRU_MSG &message, uint32_t timeout_ms) {
     payload.insert(payload.end(), message.Data, message.Data + message.DataSize);
     return payload;
 }
-Bytes can_periodic(const PASSTHRU_MSG &message, uint32_t interval_ms) {
+Bytes can_periodic(const PASSTHRU_MSG &message, uint32_t interval_ms, uint32_t expected_protocol) {
     if (interval_ms < 5 || interval_ms > 65535)
         throw Error(ERR_INVALID_TIME_INTERVAL, "periodic interval must be 5..65535 ms");
-    if (message.ProtocolID != CAN)
+    if (message.ProtocolID != expected_protocol)
         throw Error(ERR_MSG_PROTOCOL_ID, "message protocol must match CAN channel");
     const uint32_t flags = message.TxFlags;  // verbatim, as in can_transmit
     if (flags & ~static_cast<uint32_t>(CAN_29BIT_ID))
@@ -73,9 +75,9 @@ Bytes can_periodic(const PASSTHRU_MSG &message, uint32_t interval_ms) {
     return payload;
 }
 Bytes isotp_flow_control_filter(const PASSTHRU_MSG &mask, const PASSTHRU_MSG &pattern,
-                                const PASSTHRU_MSG &flow) {
+                                const PASSTHRU_MSG &flow, uint32_t expected_protocol) {
     for (const auto *message : {&mask, &pattern, &flow})
-        if (message->ProtocolID != ISO15765)
+        if (message->ProtocolID != expected_protocol)
             throw Error(ERR_MSG_PROTOCOL_ID, "filter protocol must match ISO15765 channel");
     const uint32_t flags = pattern.TxFlags;
     if (mask.TxFlags != flags || flow.TxFlags != flags)
@@ -100,8 +102,8 @@ Bytes isotp_flow_control_filter(const PASSTHRU_MSG &mask, const PASSTHRU_MSG &pa
     std::copy_n(flow.Data, 4, payload.begin() + 14);
     return payload;
 }
-Bytes isotp_transmit(const PASSTHRU_MSG &message, uint32_t timeout_ms) {
-    if (message.ProtocolID != ISO15765)
+Bytes isotp_transmit(const PASSTHRU_MSG &message, uint32_t timeout_ms, uint32_t expected_protocol) {
+    if (message.ProtocolID != expected_protocol)
         throw Error(ERR_MSG_PROTOCOL_ID, "message protocol must match ISO15765 channel");
     if (message.TxFlags & ~static_cast<uint32_t>(ISO15765_FRAME_PAD))
         throw Error(ERR_INVALID_FLAGS, "unsupported ISO15765 transmit flags");
@@ -145,7 +147,7 @@ void CanReceiver::receive(std::span<const uint8_t> body) {
         body.size() != size_t{24} + le16(body, 22)) {
         malformed_ = true; ready_.notify_all(); return;
     }
-    if (protocol_ == ISO15765) {
+    if (is_isotp_protocol(protocol_)) {
         const uint32_t timestamp = le32(body, 16);
         for (auto &output : reassembler_.feed(body.subspan(24, le16(body, 22)))) {
             if (messages_.size() == message_capacity) { overflow_ = true; break; }
@@ -192,7 +194,7 @@ bool CanReceiver::deliver_confirmed(uint16_t sequence, uint32_t timestamp) {
     const PendingTransmit sent = std::move(*found);
     pending_transmits_.erase(pending_transmits_.begin(), found + 1);
     if (sent.call) ++sent.call->confirmed;
-    if (protocol_ == ISO15765) {
+    if (is_isotp_protocol(protocol_)) {
         if (sent.message.size() >= 4) {
             if (messages_.size() == message_capacity) { overflow_ = true; return true; }
             messages_.push_back({static_cast<uint32_t>(TX_MSG_TYPE | TX_DONE), timestamp,
@@ -247,14 +249,14 @@ void CanReceiver::read(PASSTHRU_MSG *messages, uint32_t requested, uint32_t &cou
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     std::unique_lock lock(mutex_);
     count = 0;
-    const auto pending = [&] { return protocol_ == ISO15765 ? !messages_.empty() : !frames_.empty(); };
+    const auto pending = [&] { return is_isotp_protocol(protocol_) ? !messages_.empty() : !frames_.empty(); };
     while (count < requested) {
         if (stopped_) throw Error(stopped_, reason_);
-        while (protocol_ == ISO15765 && !messages_.empty() && count < requested) {
+        while (is_isotp_protocol(protocol_) && !messages_.empty() && count < requested) {
             auto message = std::move(messages_.front()); messages_.pop_front();
             auto &out = messages[count++];
             out = {};
-            out.ProtocolID = ISO15765; out.RxStatus = message.status; out.Timestamp = message.timestamp;
+            out.ProtocolID = protocol_; out.RxStatus = message.status; out.Timestamp = message.timestamp;
             out.TxFlags = message.tx_flags;
             out.DataSize = static_cast<uint32_t>(message.data.size());
             // An indication (start of message, transmit done) carries the ID alone and reports
@@ -266,7 +268,7 @@ void CanReceiver::read(PASSTHRU_MSG *messages, uint32_t requested, uint32_t &cou
             const auto frame = frames_.front(); frames_.pop_front();
             auto &message = messages[count++];
             message = {};
-            message.ProtocolID = CAN; message.RxStatus = frame.status; message.Timestamp = frame.timestamp;
+            message.ProtocolID = protocol_; message.RxStatus = frame.status; message.Timestamp = frame.timestamp;
             message.TxFlags = frame.tx_flags;
             message.DataSize = frame.size; message.ExtraDataIndex = frame.size;
             std::copy_n(frame.data.begin(), frame.size, message.Data);

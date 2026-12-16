@@ -12,19 +12,27 @@ namespace {
 using namespace mongoose;
 thread_local std::array<char, 80> last_error{};
 std::mutex devices_mutex;
-struct Device {
-    explicit Device(std::shared_ptr<Session> value) : session(std::move(value)) {}
-    std::shared_ptr<Session> session;
-    std::mutex lifecycle;
-    bool closed = false, reopen_required = false, wire_channel_open = false;
+struct Channel {
+    uint32_t id = 0;
+    uint32_t flags = 0;
+    uint32_t protocol = CAN;  // CAN, ISO15765, CAN_PS, or ISO15765_PS
+    uint32_t j1962_pins = 0;
+    bool wire_open = false;
     bool periodic_untracked = false;  // an add may have reached the adapter without a handle we hold
-    uint32_t channel = 0;
-    uint32_t channel_flags = 0;
-    uint16_t protocol = CAN;  // protocol of the open channel: CAN or ISO15765
     std::shared_ptr<CanReceiver> receiver;
     struct Filter { uint32_t handle; uint8_t table; };  // opaque firmware handle, and the wire table it lives in
     std::map<uint32_t, Filter> filters;  // public ID -> filter
     std::map<uint32_t, uint32_t> periodics;  // public periodic message ID -> firmware handle (table 4)
+};
+struct Device {
+    explicit Device(std::shared_ptr<Session> value) : session(std::move(value)) {}
+    std::shared_ptr<Session> session;
+    std::mutex lifecycle;
+    bool closed = false, reopen_required = false;
+    std::map<uint32_t, std::shared_ptr<Channel>> open_channels;
+    // Channels whose wire close (opcode 7) failed or was skipped during rollback/disconnect;
+    // PassThruClose retries closing them before shutting down the device.
+    std::vector<std::shared_ptr<Channel>> unclosed_wire_channels;
 };
 std::map<uint32_t, std::shared_ptr<Device>> devices, channels;
 uint64_t next_handle = 1;
@@ -49,11 +57,19 @@ void required(const void *pointer) { if (!pointer) throw Error(ERR_NULL_PARAMETE
 struct LockedDevice {
     std::shared_ptr<Device> state;
     std::unique_lock<std::mutex> lock;
+    std::shared_ptr<Channel> channel_state;
     LockedDevice(std::shared_ptr<Device> value, uint32_t channel_id = 0)
         : state(std::move(value)), lock(state->lifecycle) {
-        if (state->closed || (channel_id && state->channel != channel_id))
+        if (state->closed)
             throw Error(channel_id ? ERR_INVALID_CHANNEL_ID : ERR_INVALID_DEVICE_ID, "invalid or closed handle");
+        if (channel_id) {
+            auto found = state->open_channels.find(channel_id);
+            if (found == state->open_channels.end())
+                throw Error(ERR_INVALID_CHANNEL_ID, "invalid or closed handle");
+            channel_state = found->second;
+        }
     }
+    Channel &chan() const { return *channel_state; }
     Session &session() const {
         if (state->reopen_required)
             throw Error(ERR_DEVICE_NOT_CONNECTED, "channel state uncertain; close and reopen device");
@@ -80,31 +96,29 @@ LockedDevice device(uint32_t id) { return lookup(id); }
 }
 // Returns whether the channel had periodic messages running, which the caller must clear on the wire
 // before the channel is closed: a message left in the adapter's table would keep transmitting.
-bool retire_channel(Device &owner) {
-    const bool had_periodic = owner.periodic_untracked || !owner.periodics.empty();
-    owner.session->set_can_receiver({});
-    owner.receiver.reset();
-    owner.filters.clear();
-    owner.periodics.clear();
+bool retire_channel(Device &owner, Channel &ch) {
+    const bool had_periodic = ch.periodic_untracked || !ch.periodics.empty();
+    owner.session->remove_can_receiver(channel_node(ch.protocol));
+    ch.receiver.reset();
+    ch.filters.clear();
+    ch.periodics.clear();
+    owner.open_channels.erase(ch.id);
     std::lock_guard lock(devices_mutex);
-    channels.erase(owner.channel);
-    owner.channel = 0;
-    // owner.protocol stays as it was: the CloseChannel that follows must go to the node the channel was
-    // opened on (0x0601 for ISO15765, as the vendor sends it), and channel_command derives that node
-    // from it. Resetting it here sent an ISO15765 close to the CAN node. The next Connect sets it again.
+    channels.erase(ch.id);
     return had_periodic;
 }
 void uncertain_channel(Device &owner) {
     owner.reopen_required = true;
-    if (owner.receiver) owner.receiver->stop(ERR_DEVICE_NOT_CONNECTED, "channel state uncertain; reopen device");
+    for (auto &[id, ch] : owner.open_channels)
+        if (ch->receiver) ch->receiver->stop(ERR_DEVICE_NOT_CONNECTED, "channel state uncertain; reopen device");
 }
 // Preserve Session's distinction between failures before a write and ambiguous
 // wire outcomes. Definite firmware rejection is handled separately by accepted().
-Bytes channel_command(Device &owner, uint16_t opcode, std::span<const uint8_t> payload = {},
+Bytes channel_command(Device &owner, const Channel &ch, uint16_t opcode, std::span<const uint8_t> payload = {},
                       std::chrono::milliseconds timeout = std::chrono::seconds(10), uint16_t chan = 0,
                       const std::function<void(uint16_t)> &sequence_known = {}) {
     try {
-        return owner.session->command(opcode, payload, timeout, channel_node(owner.protocol), chan, sequence_known);
+        return owner.session->command(opcode, payload, timeout, channel_node(ch.protocol), chan, sequence_known);
     } catch (...) {
         if (!owner.session->usable()) uncertain_channel(owner);
         throw;
@@ -127,10 +141,10 @@ void accepted(std::span<const uint8_t> response, Allow allow = Allow::None) {
     throw Error(ERR_FAILED, message);
 }
 // Empties the adapter's periodic table (cTableClear on table 4) and forgets what was tracked of it.
-void clear_periodic_table(Device &owner) {
-    accepted(channel_command(owner, 0x10, Bytes{table_periodic, 0, 0, 0}));
-    owner.periodics.clear();
-    owner.periodic_untracked = false;
+void clear_periodic_table(Device &owner, Channel &ch) {
+    accepted(channel_command(owner, ch, 0x10, Bytes{table_periodic, 0, 0, 0}));
+    ch.periodics.clear();
+    ch.periodic_untracked = false;
 }
 // now + timeout, saturating rather than overflowing for a very long timeout.
 std::chrono::steady_clock::time_point deadline_after(uint32_t timeout_ms) {
@@ -148,11 +162,12 @@ std::chrono::milliseconds acknowledgement_budget(uint32_t timeout_ms, std::chron
     return std::clamp(std::chrono::duration_cast<milliseconds>(remaining), milliseconds(1000), milliseconds(10000));
 }
 // Every message of a write, encoded up front so a bad one is found before anything has been sent.
-std::vector<Bytes> encode_write_batch(uint16_t protocol, std::span<const PASSTHRU_MSG> messages, uint32_t timeout_ms) {
+std::vector<Bytes> encode_write_batch(uint32_t protocol, std::span<const PASSTHRU_MSG> messages, uint32_t timeout_ms) {
     std::vector<Bytes> payloads;
     payloads.reserve(messages.size());
     for (const auto &message : messages)
-        payloads.push_back(protocol == ISO15765 ? isotp_transmit(message, timeout_ms) : can_transmit(message, timeout_ms));
+        payloads.push_back(is_isotp_protocol(protocol) ? isotp_transmit(message, timeout_ms, protocol)
+                                                       : can_transmit(message, timeout_ms, protocol));
     return payloads;
 }
 uint32_t get_value(Session &session, uint8_t selector) {
@@ -198,15 +213,27 @@ int32_t J2534_CALL PassThruClose(uint32_t id) {
             std::lock_guard lock(devices_mutex);
             devices.erase(id);
         }
-        const bool periodic = retire_channel(state);
-        std::exception_ptr error;
-        if (state.wire_channel_open && periodic) {
-            try { clear_periodic_table(state); }
-            catch (...) { error = std::current_exception(); }
+        std::vector<std::pair<std::shared_ptr<Channel>, bool>> retiring;
+        while (!state.open_channels.empty()) {
+            auto ch = state.open_channels.begin()->second;
+            const bool periodic = retire_channel(state, *ch);
+            retiring.emplace_back(std::move(ch), periodic);
         }
-        if (state.wire_channel_open) {
-            try { accepted(channel_command(state, 7)); state.wire_channel_open = false; }
-            catch (...) { error = std::current_exception(); }
+        for (auto &ch : state.unclosed_wire_channels) {
+            const bool periodic = ch->periodic_untracked || !ch->periodics.empty();
+            retiring.emplace_back(std::move(ch), periodic);
+        }
+        state.unclosed_wire_channels.clear();
+        std::exception_ptr error;
+        for (auto &[ch, periodic] : retiring) {
+            if (ch->wire_open && periodic) {
+                try { clear_periodic_table(state, *ch); }
+                catch (...) { if (!error) error = std::current_exception(); }
+            }
+            if (ch->wire_open) {
+                try { accepted(channel_command(state, *ch, 7)); ch->wire_open = false; }
+                catch (...) { if (!error) error = std::current_exception(); }
+            }
         }
         try { accepted(state.session->command(5)); } catch (...) { if (!error) error = std::current_exception(); }
         try { state.session->close(); } catch (...) { if (!error) error = std::current_exception(); }
@@ -218,17 +245,24 @@ int32_t J2534_CALL PassThruConnect(uint32_t id, uint32_t protocol, uint32_t flag
         required(channel); *channel = 0;
         auto owner = device(id);
         auto &state = *owner.state;
-        if (protocol < J1850VPW || protocol > ISO15765) throw Error(ERR_INVALID_PROTOCOL_ID, "unknown protocol ID");
+        const bool valid_proto = (protocol >= J1850VPW && protocol <= ISO15765) ||
+                                 protocol == CAN_PS || protocol == ISO15765_PS;
+        if (!valid_proto) throw Error(ERR_INVALID_PROTOCOL_ID, "unknown protocol ID");
         if (!baud) throw Error(ERR_INVALID_BAUDRATE, "baud rate is zero");
         if (state.reopen_required) throw Error(ERR_DEVICE_NOT_CONNECTED, "channel state uncertain; close and reopen device");
-        if ((protocol == CAN || protocol == ISO15765) && state.channel)
-            throw Error(ERR_CHANNEL_IN_USE, "CAN hardware is already in use");
-        if (protocol != CAN && protocol != ISO15765) unsupported("channel protocol");
+        const bool supported_proto = is_can_protocol(protocol) || is_isotp_protocol(protocol);
+        if (supported_proto) {
+            for (const auto &[existing_id, existing] : state.open_channels) {
+                if (is_pin_switched_protocol(protocol) == is_pin_switched_protocol(existing->protocol))
+                    throw Error(ERR_CHANNEL_IN_USE, "CAN hardware is already in use");
+            }
+        }
+        if (!supported_proto) unsupported("channel protocol");
         if (!can_baud_supported(baud)) throw Error(ERR_INVALID_BAUDRATE, "unsupported CAN bit rate");
         // 29-bit ISO15765 has no capture, so its filter and addressing layout is unknown.
-        const uint32_t allowed = protocol == CAN ? static_cast<uint32_t>(CAN_29BIT_ID) : 0u;
-        if (flags & ~allowed) throw Error(ERR_INVALID_FLAGS, protocol == CAN ? "unsupported CAN flags"
-                                                                              : "unsupported ISO15765 flags");
+        const uint32_t allowed = is_can_protocol(protocol) ? static_cast<uint32_t>(CAN_29BIT_ID) : 0u;
+        if (flags & ~allowed) throw Error(ERR_INVALID_FLAGS, is_can_protocol(protocol) ? "unsupported CAN flags"
+                                                                                       : "unsupported ISO15765 flags");
         uint32_t allocated;
         {
             std::lock_guard lock(devices_mutex);
@@ -238,26 +272,34 @@ int32_t J2534_CALL PassThruConnect(uint32_t id, uint32_t protocol, uint32_t flag
         for (uint32_t word : {flags, baud})
             for (unsigned shift = 0; shift < 32; shift += 8)
                 payload.push_back(static_cast<uint8_t>(word >> shift));
-        auto receiver = std::make_shared<CanReceiver>(static_cast<uint16_t>(protocol));
-        state.protocol = static_cast<uint16_t>(protocol);
-        accepted(channel_command(state, 6, payload));
-        state.wire_channel_open = true;
+        auto ch = std::make_shared<Channel>();
+        ch->id = allocated;
+        ch->flags = flags;
+        ch->protocol = protocol;
+        auto receiver = std::make_shared<CanReceiver>(protocol);
+        accepted(channel_command(state, *ch, 6, payload));
+        ch->wire_open = true;
         try {
-            state.session->set_can_receiver(receiver);
-            accepted(channel_command(state, 0x12, Bytes{1,0,0,0,6,0,0,0,14,0,0,0}));
-            std::lock_guard lock(devices_mutex);
-            channels.emplace(allocated, owner.state);
-            state.channel = allocated;
-            state.channel_flags = flags;
-            state.receiver = std::move(receiver);
+            state.session->add_can_receiver(channel_node(protocol), receiver);
+            if (!is_pin_switched_protocol(protocol)) {
+                accepted(channel_command(state, *ch, 0x12, Bytes{1,0,0,0,6,0,0,0,14,0,0,0}));
+                ch->j1962_pins = 0x060eu;
+            }
+            ch->receiver = std::move(receiver);
+            state.open_channels.emplace(allocated, ch);
+            {
+                std::lock_guard lock(devices_mutex);
+                channels.emplace(allocated, owner.state);
+            }
             *channel = allocated;
         } catch (...) {
             const auto original = std::current_exception();
-            state.session->set_can_receiver({});
+            state.session->remove_can_receiver(channel_node(protocol));
             if (!state.reopen_required) {
-                try { accepted(channel_command(state, 7)); state.wire_channel_open = false; }
+                try { accepted(channel_command(state, *ch, 7)); ch->wire_open = false; }
                 catch (...) { state.reopen_required = true; }
             }
+            if (ch->wire_open) state.unclosed_wire_channels.push_back(std::move(ch));
             std::rethrow_exception(original);
         }
     });
@@ -266,14 +308,19 @@ int32_t J2534_CALL PassThruDisconnect(uint32_t id) {
     return guarded([&] {
         auto owner = lookup(id, true);
         auto &state = *owner.state;
-        const bool periodic = retire_channel(state);
+        auto ch = owner.channel_state;
+        const bool periodic = retire_channel(state, *ch);
         std::exception_ptr error;
         if (periodic) {
-            try { clear_periodic_table(state); }
+            try { clear_periodic_table(state, *ch); }
             catch (...) { error = std::current_exception(); }
         }
-        try { accepted(channel_command(state, 7)); state.wire_channel_open = false; }
-        catch (...) { state.reopen_required = true; throw; }
+        try { accepted(channel_command(state, *ch, 7)); ch->wire_open = false; }
+        catch (...) {
+            state.reopen_required = true;
+            if (ch->wire_open) state.unclosed_wire_channels.push_back(std::move(ch));
+            throw;
+        }
         if (error) { state.reopen_required = true; std::rethrow_exception(error); }
     });
 }
@@ -283,7 +330,7 @@ int32_t J2534_CALL PassThruReadMsgs(uint32_t channel, PASSTHRU_MSG *messages, ui
         auto owner = lookup(channel, true);
         if (!requested || requested > 10000) throw Error(ERR_FAILED, "requested message count must be 1..10000");
         owner.session(); // reject uncertain state before releasing lifecycle ownership
-        auto receiver = owner.state->receiver;
+        auto receiver = owner.chan().receiver;
         owner.lock.unlock(); // Disconnect/Close must be able to wake a blocked reader
         receiver->read(messages, requested, *count, timeout);
     });
@@ -294,13 +341,14 @@ int32_t J2534_CALL PassThruWriteMsgs(uint32_t channel, PASSTHRU_MSG *messages, u
         auto owner = lookup(channel, true);
         owner.session();
         auto &state = *owner.state;
+        auto &ch = owner.chan();
         if (!requested || requested > 10000) throw Error(ERR_FAILED, "message count must be 1..10000");
         // Without a flow-control filter the adapter cannot answer a multi-frame reply.
-        if (state.protocol == ISO15765 && state.filters.empty())
+        if (is_isotp_protocol(ch.protocol) && ch.filters.empty())
             throw Error(ERR_NO_FLOW_CONTROL, "ISO15765 channel has no flow-control filter");
         const auto deadline = deadline_after(timeout);
-        const auto payloads = encode_write_batch(state.protocol, std::span(messages, requested), timeout);
-        auto receiver = state.receiver;
+        const auto payloads = encode_write_batch(ch.protocol, std::span(messages, requested), timeout);
+        auto receiver = ch.receiver;
         if (!receiver) throw Error(ERR_DEVICE_NOT_CONNECTED, "channel has no receiver");
         const auto call = std::make_shared<CanReceiver::TransmitCount>();
         try {
@@ -322,7 +370,7 @@ int32_t J2534_CALL PassThruWriteMsgs(uint32_t channel, PASSTHRU_MSG *messages, u
                 // out on its first command, while three one-message writes back to back were all accepted.
                 constexpr uint16_t one_message_transaction = 1;
                 try {
-                    const auto response = channel_command(state, 8, payloads[index], budget, one_message_transaction, record);
+                    const auto response = channel_command(state, ch, 8, payloads[index], budget, one_message_transaction, record);
                     if (Session::status(response) == 0x101) throw Error(ERR_BUFFER_FULL, "adapter transmit buffer full");
                     accepted(response, Allow::Queued);
                 }
@@ -355,33 +403,34 @@ int32_t J2534_CALL PassThruStartPeriodicMsg(uint32_t channel, PASSTHRU_MSG *mess
         auto owner = lookup(channel, true);
         owner.session();
         auto &state = *owner.state;
-        if (state.protocol != CAN) unsupported("periodic messages are implemented for CAN channels only");
-        const auto payload = can_periodic(*message, interval);
-        if (state.periodics.size() >= 10) throw Error(ERR_EXCEEDED_LIMIT, "at most 10 periodic messages per channel");
+        auto &ch = owner.chan();
+        if (!is_can_protocol(ch.protocol)) unsupported("periodic messages are implemented for CAN channels only");
+        const auto payload = can_periodic(*message, interval, ch.protocol);
+        if (ch.periodics.size() >= 10) throw Error(ERR_EXCEEDED_LIMIT, "at most 10 periodic messages per channel");
         uint32_t allocated;
         { std::lock_guard lock(devices_mutex); allocated = allocate_handle(); }
-        const bool was_untracked = state.periodic_untracked;
-        state.periodic_untracked = true;  // until the entry is known to sit in `periodics`
-        auto response = channel_command(state, 0x0d, payload);
+        const bool was_untracked = ch.periodic_untracked;
+        ch.periodic_untracked = true;  // until the entry is known to sit in `periodics`
+        auto response = channel_command(state, ch, 0x0d, payload);
         try { accepted(response); }
-        catch (...) { state.periodic_untracked = was_untracked; throw; }
+        catch (...) { ch.periodic_untracked = was_untracked; throw; }
         if (response.size() < 24) {
             uncertain_channel(state);
             throw Error(ERR_FAILED, "periodic response missing firmware handle; reopen device");
         }
         const auto handle = le32(response, 20);
-        try { state.periodics.emplace(allocated, handle); }
+        try { ch.periodics.emplace(allocated, handle); }
         catch (...) {
             const auto original = std::current_exception();
             Bytes remove(8, 0); remove[0] = table_periodic;
             put16(remove, 4, static_cast<uint16_t>(handle)); put16(remove, 6, static_cast<uint16_t>(handle >> 16));
             try {
-                accepted(channel_command(state, 0x0e, remove));
-                state.periodic_untracked = was_untracked;
+                accepted(channel_command(state, ch, 0x0e, remove));
+                ch.periodic_untracked = was_untracked;
             } catch (...) { uncertain_channel(state); }
             std::rethrow_exception(original);
         }
-        state.periodic_untracked = was_untracked;
+        ch.periodic_untracked = was_untracked;
         *id = allocated;
     });
 }
@@ -390,12 +439,13 @@ int32_t J2534_CALL PassThruStopPeriodicMsg(uint32_t channel, uint32_t id) {
         auto owner = lookup(channel, true);
         owner.session();
         auto &state = *owner.state;
-        const auto found = state.periodics.find(id);
-        if (found == state.periodics.end()) throw Error(ERR_INVALID_MSG_ID, "invalid periodic message ID for channel");
+        auto &ch = owner.chan();
+        const auto found = ch.periodics.find(id);
+        if (found == ch.periodics.end()) throw Error(ERR_INVALID_MSG_ID, "invalid periodic message ID for channel");
         Bytes payload(8, 0); payload[0] = table_periodic;
         put16(payload, 4, static_cast<uint16_t>(found->second)); put16(payload, 6, static_cast<uint16_t>(found->second >> 16));
-        accepted(channel_command(state, 0x0e, payload));
-        state.periodics.erase(found);
+        accepted(channel_command(state, ch, 0x0e, payload));
+        ch.periodics.erase(found);
     });
 }
 int32_t J2534_CALL PassThruStartMsgFilter(uint32_t channel, uint32_t type, PASSTHRU_MSG *mask, PASSTHRU_MSG *pattern, PASSTHRU_MSG *flow, uint32_t *id) {
@@ -404,38 +454,39 @@ int32_t J2534_CALL PassThruStartMsgFilter(uint32_t channel, uint32_t type, PASST
         auto owner = lookup(channel, true);
         owner.session();
         auto &state = *owner.state;
+        auto &ch = owner.chan();
         Bytes payload;
-        if (state.protocol == ISO15765) {
+        if (is_isotp_protocol(ch.protocol)) {
             if (type != FLOW_CONTROL_FILTER) unsupported("only ISO15765 FLOW_CONTROL_FILTER is implemented");
             if (!flow) throw Error(ERR_NULL_PARAMETER, "FLOW_CONTROL_FILTER requires a flow-control message");
             // The vendor refuses a 65th flow-control filter ("Only 64 filters are permitted total").
-            if (std::count_if(state.filters.begin(), state.filters.end(),
+            if (std::count_if(ch.filters.begin(), ch.filters.end(),
                               [](const auto &entry) { return entry.second.table == table_flow_control; }) >= 64)
                 throw Error(ERR_EXCEEDED_LIMIT, "at most 64 flow-control filters per channel");
-            payload = isotp_flow_control_filter(*mask, *pattern, *flow);
+            payload = isotp_flow_control_filter(*mask, *pattern, *flow, ch.protocol);
         } else {
             if (type != PASS_FILTER && type != BLOCK_FILTER)
                 unsupported("only CAN PASS_FILTER and BLOCK_FILTER are implemented");
             if (flow) throw Error(ERR_INVALID_MSG, "PASS_FILTER and BLOCK_FILTER require no flow-control message");
-            payload = type == PASS_FILTER ? can_pass_filter(*mask, *pattern, state.channel_flags)
-                                          : can_block_filter(*mask, *pattern, state.channel_flags);
+            payload = type == PASS_FILTER ? can_pass_filter(*mask, *pattern, ch.flags, ch.protocol)
+                                          : can_block_filter(*mask, *pattern, ch.flags, ch.protocol);
         }
-        const uint8_t table = state.protocol == ISO15765 ? table_flow_control
+        const uint8_t table = is_isotp_protocol(ch.protocol) ? table_flow_control
                             : type == BLOCK_FILTER ? table_block : table_pass;
         uint32_t allocated;
         { std::lock_guard lock(devices_mutex); allocated = allocate_handle(); }
-        auto response = channel_command(state, 0x0d, payload);
+        auto response = channel_command(state, ch, 0x0d, payload);
         accepted(response);
         if (response.size() < 24) {
             uncertain_channel(state);
             throw Error(ERR_FAILED, "filter response missing firmware handle; reopen device");
         }
         const auto handle = le32(response, 20);
-        try { state.filters.emplace(allocated, Device::Filter{handle, table}); }
+        try { ch.filters.emplace(allocated, Channel::Filter{handle, table}); }
         catch (...) {
             const auto original = std::current_exception();
             Bytes remove(8, 0); remove[0] = table; put16(remove, 4, static_cast<uint16_t>(handle)); put16(remove, 6, static_cast<uint16_t>(handle >> 16));
-            try { accepted(channel_command(state, 0x0e, remove)); }
+            try { accepted(channel_command(state, ch, 0x0e, remove)); }
             catch (...) { uncertain_channel(state); }
             std::rethrow_exception(original);
         }
@@ -446,14 +497,15 @@ int32_t J2534_CALL PassThruStopMsgFilter(uint32_t channel, uint32_t id) {
     return guarded([&] {
         auto owner = lookup(channel, true); owner.session();
         auto &state = *owner.state;
-        const auto found = state.filters.find(id);
-        if (found == state.filters.end()) throw Error(ERR_INVALID_FILTER_ID, "invalid filter ID for channel");
+        auto &ch = owner.chan();
+        const auto found = ch.filters.find(id);
+        if (found == ch.filters.end()) throw Error(ERR_INVALID_FILTER_ID, "invalid filter ID for channel");
         Bytes payload(8, 0);
         payload[0] = found->second.table;  // the table the filter was added to
         put16(payload, 4, static_cast<uint16_t>(found->second.handle));
         put16(payload, 6, static_cast<uint16_t>(found->second.handle >> 16));
-        accepted(channel_command(state, 0x0e, payload));
-        state.filters.erase(found);
+        accepted(channel_command(state, ch, 0x0e, payload));
+        ch.filters.erase(found);
     });
 }
 int32_t J2534_CALL PassThruSetProgrammingVoltage(uint32_t id, uint32_t, uint32_t) {
@@ -482,14 +534,15 @@ void channel_ioctl(uint32_t channel, uint32_t ioctl_id) {
     auto owner = lookup(channel, true);
     owner.session();
     auto &state = *owner.state;
-    const auto receiver = state.receiver;
+    auto &ch = owner.chan();
+    const auto receiver = ch.receiver;
     switch (ioctl_id) {
     case CLEAR_TX_BUFFER:
-        accepted(channel_command(state, 0x11, Bytes{2, 0, 0, 0}));
+        accepted(channel_command(state, ch, 0x11, Bytes{2, 0, 0, 0}));
         if (receiver) receiver->forget_transmits();
         return;
     case CLEAR_RX_BUFFER:
-        accepted(channel_command(state, 0x11, Bytes{3, 0, 0, 0}));
+        accepted(channel_command(state, ch, 0x11, Bytes{3, 0, 0, 0}));
         // Frames that arrived before the response are stale; anything after it is new.
         if (receiver) receiver->flush_receive();
         return;
@@ -497,18 +550,18 @@ void channel_ioctl(uint32_t channel, uint32_t ioctl_id) {
         // Clear each wire table this channel actually filled, then forget the handles. With no
         // filters there is nothing to say to the adapter.
         for (const uint8_t table : {table_pass, table_block, table_flow_control}) {
-            const bool used = std::any_of(state.filters.begin(), state.filters.end(),
+            const bool used = std::any_of(ch.filters.begin(), ch.filters.end(),
                                           [table](const auto &entry) { return entry.second.table == table; });
             if (!used) continue;
-            accepted(channel_command(state, 0x10, Bytes{table, 0, 0, 0}));
-            for (auto entry = state.filters.begin(); entry != state.filters.end();)
-                entry = entry->second.table == table ? state.filters.erase(entry) : std::next(entry);
+            accepted(channel_command(state, ch, 0x10, Bytes{table, 0, 0, 0}));
+            for (auto entry = ch.filters.begin(); entry != ch.filters.end();)
+                entry = entry->second.table == table ? ch.filters.erase(entry) : std::next(entry);
         }
         return;
     }
     case CLEAR_PERIODIC_MSGS:
-        if (!state.periodic_untracked && state.periodics.empty()) return;  // nothing to say to the adapter
-        clear_periodic_table(state);
+        if (!ch.periodic_untracked && ch.periodics.empty()) return;  // nothing to say to the adapter
+        clear_periodic_table(state, ch);
         return;
     default:
         throw Error(ERR_INVALID_IOCTL_ID, "not a channel IOCTL");
@@ -518,9 +571,10 @@ void channel_ioctl(uint32_t channel, uint32_t ioctl_id) {
 // order (PassThruIoctl case 1 and 2): input and its list pointer must be non-null, 1..50 parameters, and
 // the output pointer must be NULL. A get reads each value from the firmware with cGetValue (0x0c) on the
 // channel node, the selector at +12 of the body and the value at response+24; a set writes it with
-// cSetValue (0x0b), selector then value. LOOPBACK never leaves the host. Unlike the vendor, which
-// applies a list one parameter at a time and stops at the first failure, a set validates every entry
-// before writing any, so a bad value cannot leave the channel half configured.
+// cSetValue (0x0b), selector then value. LOOPBACK never leaves the host. J1962_PINS (on *_PS channels
+// only) routes through cSetPin (0x12) with the high/low pin bytes and caches the active pin pair on the
+// channel. Unlike the vendor, which applies a list one parameter at a time and stops at the first failure,
+// a set validates every entry before writing any, so a bad value cannot leave the channel half configured.
 void config_ioctl(uint32_t channel, uint32_t ioctl_id, void *input, void *output) {
     auto owner = lookup(channel, true);
     owner.session();
@@ -531,20 +585,32 @@ void config_ioctl(uint32_t channel, uint32_t ioctl_id, void *input, void *output
         throw Error(ERR_FAILED, "NumOfParams is unreasonable; is the input a bogus pointer?");
     if (output) throw Error(ERR_FAILED, "the output parameter must be NULL");
     auto &state = *owner.state;
-    const auto receiver = state.receiver;
+    auto &ch = owner.chan();
+    const auto receiver = ch.receiver;
     const std::span<SCONFIG> items(list->ConfigPtr, list->NumOfParams);
     if (ioctl_id == SET_CONFIG)
-        for (const auto &item : items) config_validate_set(state.protocol, item.Parameter, item.Value);
+        for (const auto &item : items) config_validate_set(ch.protocol, item.Parameter, item.Value);
     for (auto &item : items) {
-        const auto route = config_route(state.protocol, item.Parameter);
+        const auto route = config_route(ch.protocol, item.Parameter);
         if (route.where == ConfigRoute::Where::HostLoopback) {
             if (!receiver) throw Error(ERR_DEVICE_NOT_CONNECTED, "channel has no receiver");
             if (ioctl_id == GET_CONFIG) item.Value = receiver->loopback() ? 1 : 0;
             else receiver->set_loopback(item.Value != 0);
             continue;
         }
+        if (route.where == ConfigRoute::Where::PinSelect) {
+            if (ioctl_id == GET_CONFIG) {
+                item.Value = ch.j1962_pins;
+            } else {
+                const uint8_t pin_hi = static_cast<uint8_t>((item.Value >> 8) & 0xffu);
+                const uint8_t pin_lo = static_cast<uint8_t>(item.Value & 0xffu);
+                accepted(channel_command(state, ch, 0x12, Bytes{1, 0, 0, 0, pin_hi, 0, 0, 0, pin_lo, 0, 0, 0}));
+                ch.j1962_pins = item.Value;
+            }
+            continue;
+        }
         if (ioctl_id == GET_CONFIG) {
-            const auto response = channel_command(state, 0xc, Bytes{static_cast<uint8_t>(route.selector), 0, 0, 0});
+            const auto response = channel_command(state, ch, 0xc, Bytes{static_cast<uint8_t>(route.selector), 0, 0, 0});
             accepted(response);
             if (response.size() < 28 || le32(response, 20) != route.selector)
                 throw Error(ERR_FAILED, "invalid get-value response");
@@ -553,7 +619,7 @@ void config_ioctl(uint32_t channel, uint32_t ioctl_id, void *input, void *output
             Bytes payload(8, 0);
             put16(payload, 0, static_cast<uint16_t>(route.selector));
             put16(payload, 4, static_cast<uint16_t>(item.Value)); put16(payload, 6, static_cast<uint16_t>(item.Value >> 16));
-            accepted(channel_command(state, 0xb, payload));
+            accepted(channel_command(state, ch, 0xb, payload));
         }
     }
 }

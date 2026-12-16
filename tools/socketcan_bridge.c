@@ -26,12 +26,12 @@ enum { batch = 32, read_wait_ms = 100, poll_wait_ms = 200 };
 
 struct options {
     const char *device, *interface;
-    uint32_t bitrate, connect_flags;
+    uint32_t bitrate, connect_flags, protocol, pins;
     int transmit;
     unsigned stats_seconds;
 };
 struct bridge {
-    uint32_t channel;
+    uint32_t channel, protocol;
     int socket;
     int transmit;
     unsigned stats_seconds;
@@ -56,11 +56,12 @@ static int fatal(int32_t status) {
 }
 static void usage(void) {
     fprintf(stderr,
-            "Usage: mongoose-socketcan [--device NAME] [--bitrate N] [--29bit] [--transmit] [--stats SECONDS] IFNAME\n"
+            "Usage: mongoose-socketcan [--device NAME] [--bitrate N] [--pins HI,LO] [--29bit] [--transmit] [--stats SECONDS] IFNAME\n"
             "  IFNAME     an existing, up CAN interface, normally a vcan:\n"
             "               ip link add dev mongoose0 type vcan && ip link set mongoose0 up\n"
             "  --device   J2534 open name: serial:S, tty:/dev/ttyACMn, ... (default: the one connected adapter)\n"
             "  --bitrate  the vehicle bus rate (default 500000); a wrong rate on a live bus is not harmless\n"
+            "  --pins     J1962 CAN_PS pin pair HI,LO (e.g. 3,11 for MS-CAN; default uses standard pins 6,14)\n"
             "  --29bit    open the channel for 29-bit identifiers (transmit accepts both widths either way)\n"
             "  --transmit send frames written to IFNAME onto the vehicle bus (default: listen only)\n"
             "  --stats    print frame counts to stderr every SECONDS\n");
@@ -73,13 +74,29 @@ static int parse_number(const char *text, unsigned long maximum, unsigned long *
     *value = parsed;
     return 1;
 }
+static int parse_pins(const char *text, uint32_t *pins) {
+    const char *comma = strchr(text, ',');
+    if (!comma || comma == text || !comma[1]) return 0;
+    char hi_buf[8];
+    const size_t hi_len = (size_t)(comma - text);
+    if (hi_len >= sizeof hi_buf) return 0;
+    memcpy(hi_buf, text, hi_len);
+    hi_buf[hi_len] = '\0';
+    unsigned long hi = 0, lo = 0;
+    if (!parse_number(hi_buf, 15, &hi) || !parse_number(comma + 1, 15, &lo)) return 0;
+    if (!hi || !lo || hi == lo || hi == 4 || hi == 5 || lo == 4 || lo == 5) return 0;
+    *pins = (uint32_t)((hi << 8) | lo);
+    return 1;
+}
 static int parse(int argc, char **argv, struct options *options) {
-    *options = (struct options){NULL, NULL, 500000, 0, 0, 0};
+    *options = (struct options){NULL, NULL, 500000, 0, CAN, 0, 0, 0};
     for (int i = 1; i < argc; ++i) {
         unsigned long value = 0;
         if (!strcmp(argv[i], "--device") && i + 1 < argc) options->device = argv[++i];
         else if (!strcmp(argv[i], "--bitrate") && i + 1 < argc && parse_number(argv[++i], 1000000, &value) && value)
             options->bitrate = (uint32_t)value;
+        else if (!strcmp(argv[i], "--pins") && i + 1 < argc && parse_pins(argv[++i], &options->pins))
+            options->protocol = CAN_PS;
         else if (!strcmp(argv[i], "--29bit")) options->connect_flags = CAN_29BIT_ID;
         else if (!strcmp(argv[i], "--transmit")) options->transmit = 1;
         else if (!strcmp(argv[i], "--stats") && i + 1 < argc && parse_number(argv[++i], 86400, &value))
@@ -116,12 +133,12 @@ static int to_socketcan(const PASSTHRU_MSG *message, struct can_frame *frame) {
     memcpy(frame->data, &message->Data[4], frame->len);
     return 1;
 }
-static int from_socketcan(const struct can_frame *frame, PASSTHRU_MSG *message) {
+static int from_socketcan(const struct can_frame *frame, PASSTHRU_MSG *message, uint32_t protocol) {
     if (frame->can_id & (CAN_RTR_FLAG | CAN_ERR_FLAG) || frame->len > 8) return 0;  /* J2534 has no remote frames */
     memset(message, 0, sizeof *message);
     const int extended = (frame->can_id & CAN_EFF_FLAG) != 0;
     const uint32_t id = frame->can_id & (extended ? CAN_EFF_MASK : CAN_SFF_MASK);
-    message->ProtocolID = CAN;
+    message->ProtocolID = protocol;
     message->TxFlags = extended ? CAN_29BIT_ID : 0;
     message->Data[0] = (uint8_t)(id >> 24); message->Data[1] = (uint8_t)(id >> 16);
     message->Data[2] = (uint8_t)(id >> 8); message->Data[3] = (uint8_t)id;
@@ -172,7 +189,7 @@ static void host_to_vehicle(struct bridge *bridge) {
         uint32_t count = 0;
         struct can_frame frame;
         while (count < batch && recv(bridge->socket, &frame, sizeof frame, MSG_DONTWAIT) == (ssize_t)sizeof frame) {
-            if (bridge->transmit && from_socketcan(&frame, &messages[count])) ++count;
+            if (bridge->transmit && from_socketcan(&frame, &messages[count], bridge->protocol)) ++count;
             else atomic_fetch_add(&bridge->refused, 1);
         }
         if (!count) continue;
@@ -209,6 +226,7 @@ int main(int argc, char **argv) {
     if (!parse(argc, argv, &options)) { usage(); return 2; }
     static struct bridge state;
     struct bridge *bridge = &state;
+    bridge->protocol = options.protocol;
     bridge->transmit = options.transmit;
     bridge->stats_seconds = options.stats_seconds;
     if ((bridge->socket = open_interface(options.interface)) < 0) return 1;
@@ -222,19 +240,28 @@ int main(int argc, char **argv) {
     uint32_t device = 0, filter = 0;
     int32_t status = PassThruOpen((void *)options.device, &device);
     if (status) { report("PassThruOpen", status); goto close_socket; }
-    if ((status = PassThruConnect(device, CAN, options.connect_flags, options.bitrate, &bridge->channel))) {
+    if ((status = PassThruConnect(device, options.protocol, options.connect_flags, options.bitrate, &bridge->channel))) {
         report("PassThruConnect", status); goto close_device;
+    }
+    if (options.pins) {
+        SCONFIG pin_cfg = {J1962_PINS, options.pins};
+        SCONFIG_LIST list = {1, &pin_cfg};
+        if ((status = PassThruIoctl(bridge->channel, SET_CONFIG, &list, NULL))) {
+            report("PassThruIoctl(J1962_PINS)", status); goto disconnect;
+        }
     }
     /* A raw CAN channel delivers nothing without a filter; an all-zero mask passes every frame. */
     PASSTHRU_MSG mask = {0}, pattern = {0};
-    mask.ProtocolID = pattern.ProtocolID = CAN;
+    mask.ProtocolID = pattern.ProtocolID = options.protocol;
     mask.TxFlags = pattern.TxFlags = options.connect_flags;
     mask.DataSize = pattern.DataSize = 4;
     if ((status = PassThruStartMsgFilter(bridge->channel, PASS_FILTER, &mask, &pattern, NULL, &filter))) {
         report("PassThruStartMsgFilter", status); goto disconnect;
     }
-    fprintf(stderr, "mongoose-socketcan: bridging %s at %u bit/s, %s-bit channel, %s\n", options.interface,
-            options.bitrate, options.connect_flags ? "29" : "11",
+    const unsigned pin_hi = options.pins ? (options.pins >> 8) & 0xffu : 6u;
+    const unsigned pin_lo = options.pins ? options.pins & 0xffu : 14u;
+    fprintf(stderr, "mongoose-socketcan: bridging %s at %u bit/s (pins %u/%u), %s-bit channel, %s\n", options.interface,
+            options.bitrate, pin_hi, pin_lo, options.connect_flags ? "29" : "11",
             options.transmit ? "TRANSMIT ENABLED: frames written to the interface go to the vehicle" : "listen only");
 
     pthread_t reader, reporter;

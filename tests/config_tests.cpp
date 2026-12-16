@@ -50,6 +50,8 @@ void can_selectors() {
     CHECK(config_route(CAN, cfg_loopback).where == ConfigRoute::Where::HostLoopback);
     // Vendor 10018960: J1962_PINS is an error off the *_PS protocols, anything unlisted is unsupported.
     CHECK(route_error(CAN, cfg_j1962_pins) == ERR_FAILED && route_error(ISO15765, cfg_j1962_pins) == ERR_FAILED);
+    CHECK(config_route(CAN_PS, cfg_j1962_pins).where == ConfigRoute::Where::PinSelect);
+    CHECK(config_route(ISO15765_PS, cfg_j1962_pins).where == ConfigRoute::Where::PinSelect);
     for (uint32_t parameter : {0x07u, 0x09u, 0x13u, 0x8010u, 0xc002u, 0x10000005u, 0x10000008u, 0u})
         CHECK(route_error(CAN, parameter) == ERR_NOT_SUPPORTED && route_error(ISO15765, parameter) == ERR_NOT_SUPPORTED);
     CHECK(route_error(J1850VPW, cfg_data_rate) == ERR_NOT_SUPPORTED && route_error(ISO9141, cfg_data_rate) == ERR_NOT_SUPPORTED);
@@ -86,6 +88,10 @@ void ranges() {
         CHECK(set_error(protocol, cfg_dt_pullup_value, 0) == ERR_NOT_SUPPORTED);
     }
     CHECK(set_error(ISO15765, cfg_dt_half_duplex, 1) == ERR_NOT_SUPPORTED);
+    // J1962_PINS on *_PS channels: pins 3/11 (MS-CAN) and 6/14 (HS-CAN) valid; ground/power/duplicate rejected.
+    CHECK(set_error(ISO15765_PS, cfg_j1962_pins, 0x030b) == 0 && set_error(CAN_PS, cfg_j1962_pins, 0x060e) == 0);
+    CHECK(set_error(ISO15765_PS, cfg_j1962_pins, 0x040b) == ERR_INVALID_IOCTL_VALUE);
+    CHECK(set_error(ISO15765_PS, cfg_j1962_pins, 0x0303) == ERR_INVALID_IOCTL_VALUE);
     // NON_VOLATILE_STORE_2..10 (0xC002-0xC00A) write non-volatile memory and are not in either table.
     for (uint32_t parameter = 0xc002; parameter <= 0xc00a; ++parameter)
         CHECK(set_error(CAN, parameter, 1) == ERR_NOT_SUPPORTED && set_error(ISO15765, parameter, 1) == ERR_NOT_SUPPORTED);

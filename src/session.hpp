@@ -4,6 +4,7 @@
 #include <array>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 namespace mongoose {
@@ -24,13 +25,16 @@ public:
     void close();
     bool usable();
     void set_can_receiver(std::shared_ptr<CanReceiver> receiver);
+    void add_can_receiver(uint16_t node, std::shared_ptr<CanReceiver> receiver);
+    void remove_can_receiver(uint16_t node);
     static uint32_t status(std::span<const uint8_t> response);
 private:
     void receive(std::span<const uint8_t> bytes);
     void failed(const std::string &reason);
+    void stop_receivers(int32_t code, const std::string &reason);
     std::unique_ptr<Transport> transport_;
     Decoder decoder_;
-    std::shared_ptr<CanReceiver> can_receiver_;
+    std::map<uint16_t, std::shared_ptr<CanReceiver>> can_receivers_;
     std::timed_mutex transaction_;
     std::mutex mutex_, close_mutex_;
     std::condition_variable ready_;

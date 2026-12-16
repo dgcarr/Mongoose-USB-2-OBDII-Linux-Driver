@@ -266,7 +266,7 @@ with CAN diagnostics. You asked for no new diagnostic tool, and chose a SocketCA
 - [x] A systemd unit (`packaging/mongoose-socketcan@.service`), so the guide's `ip link` steps are not per boot;
   installed and started on this machine against the real adapter, then removed. It found the missing `ldconfig` in
   the install instructions.
-- Not reachable without new work and hardware: the Volvo medium-speed CAN on pins 3/11 (the `*_PS` protocols).
+- [x] Volvo medium-speed CAN on pins 3/11 (`CAN_PS` / `ISO15765_PS` + `J1962_PINS`, `mongoose-socketcan --pins 3,11 --bitrate 125000`): verified live on a 2007 Volvo V70 P3 across 9 MS-CAN ECUs (`libmongoose_j2534.so`) and DIM/CCM (`mongoose-socketcan`).
 
 ## Before the repository goes public (you said it will, once deployment ready)
 

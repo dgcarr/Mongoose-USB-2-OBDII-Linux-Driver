@@ -90,6 +90,7 @@ its original `analysis/probe.py` path, which is left intact so the record stays 
 | 2026-09-13 | Used Ghidra to trace startup, 47 control senders and 55 kernel functions |
 | 2026-09-13 | Recovered vendor USB initialization, queue layout and message/ISO15765 handling |
 | 2026-09-13 | Independent pass: machine-extracted enumerations; framing, routing, opcode rule and microsecond timestamps confirmed on hardware over plain cdc_acm |
+| 2026-12-16 | Confirmed `CAN_PS` (`0x1501`), `ISO15765_PS` (`0x1601`), `125000` bps and `cSetPin` `3/11` in Windows capture and on live car |
 
 ## Next work
 

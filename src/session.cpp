@@ -17,16 +17,23 @@ Session::Session(std::unique_ptr<Transport> transport) : transport_(std::move(tr
     } catch (...) { try { transport_->stop(); } catch (...) {} throw; }
 }
 Session::~Session() { try { close(); } catch (...) {} }
+void Session::stop_receivers(int32_t code, const std::string &reason) {
+    for (auto &[node, receiver] : can_receivers_)
+        if (receiver) receiver->stop(code, reason);
+}
 void Session::failed(const std::string &reason) {
     std::lock_guard lock(mutex_);
     if (failure_.empty()) failure_ = reason;
-    if (can_receiver_) can_receiver_->stop(ERR_DEVICE_NOT_CONNECTED, failure_);
+    stop_receivers(ERR_DEVICE_NOT_CONNECTED, failure_);
     ready_.notify_all();
 }
 void Session::receive(std::span<const uint8_t> bytes) {
     std::lock_guard lock(mutex_);
     for (auto &body : decoder_.feed(bytes)) {
-        if (can_receiver_) can_receiver_->receive(body);
+        if (body.size() >= 4) {
+            if (auto it = can_receivers_.find(le16(body, 2)); it != can_receivers_.end() && it->second)
+                it->second->receive(body);
+        }
         // Data and indications cannot satisfy commands.
         if (pending_ && !response_ && body.size() >= minimum_ &&
             response_opcode(le16(body, 4)) && le16(body, 0) == 0 &&
@@ -88,14 +95,14 @@ Bytes Session::command(uint16_t opcode, std::span<const uint8_t> payload,
         // Keep any root cause the transport already reported; it is more specific.
         state.lock(); pending_ = 0;
         if (failure_.empty()) failure_ = "write failed; reopen before retrying";
-        if (can_receiver_) can_receiver_->stop(ERR_DEVICE_NOT_CONNECTED, failure_);
+        stop_receivers(ERR_DEVICE_NOT_CONNECTED, failure_);
         throw;
     }
     state.lock();
     if (!ready_.wait_until(state, deadline, [this] { return response_ || closing_ || !failure_.empty(); })) {
         pending_ = 0;
         failure_ = "response timed out; reopen to avoid accepting a late response";
-        if (can_receiver_) can_receiver_->stop(ERR_DEVICE_NOT_CONNECTED, failure_);
+        stop_receivers(ERR_DEVICE_NOT_CONNECTED, failure_);
         throw Error(ERR_TIMEOUT, failure_);
     }
     pending_ = 0;
@@ -121,10 +128,28 @@ bool Session::usable() {
 }
 void Session::set_can_receiver(std::shared_ptr<CanReceiver> receiver) {
     std::lock_guard lock(mutex_);
-    if (can_receiver_) can_receiver_->stop(ERR_INVALID_CHANNEL_ID, "CAN channel retired");
-    can_receiver_ = std::move(receiver);
-    if (can_receiver_ && (closing_ || !failure_.empty()))
-        can_receiver_->stop(ERR_DEVICE_NOT_CONNECTED, "device connection lost");
+    stop_receivers(ERR_INVALID_CHANNEL_ID, "CAN channel retired");
+    can_receivers_.clear();
+    if (receiver) {
+        if (closing_ || !failure_.empty())
+            receiver->stop(ERR_DEVICE_NOT_CONNECTED, "device connection lost");
+        can_receivers_[channel_node(receiver->protocol())] = std::move(receiver);
+    }
+}
+void Session::add_can_receiver(uint16_t node, std::shared_ptr<CanReceiver> receiver) {
+    std::lock_guard lock(mutex_);
+    if (auto it = can_receivers_.find(node); it != can_receivers_.end() && it->second)
+        it->second->stop(ERR_INVALID_CHANNEL_ID, "CAN channel retired");
+    if (receiver && (closing_ || !failure_.empty()))
+        receiver->stop(ERR_DEVICE_NOT_CONNECTED, "device connection lost");
+    can_receivers_[node] = std::move(receiver);
+}
+void Session::remove_can_receiver(uint16_t node) {
+    std::lock_guard lock(mutex_);
+    if (auto it = can_receivers_.find(node); it != can_receivers_.end()) {
+        if (it->second) it->second->stop(ERR_INVALID_CHANNEL_ID, "CAN channel retired");
+        can_receivers_.erase(it);
+    }
 }
 void Session::close() {
     std::lock_guard close_lock(close_mutex_);
@@ -132,7 +157,7 @@ void Session::close() {
         std::lock_guard state(mutex_);
         if (stopped_) return;
         closing_ = true; ready_.notify_all();
-        if (can_receiver_) can_receiver_->stop(ERR_DEVICE_NOT_CONNECTED, "device closed");
+        stop_receivers(ERR_DEVICE_NOT_CONNECTED, "device closed");
     }
     std::lock_guard transaction(transaction_);
     { std::lock_guard state(mutex_); stopped_ = true; }

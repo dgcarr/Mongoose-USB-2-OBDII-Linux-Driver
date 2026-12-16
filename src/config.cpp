@@ -51,21 +51,33 @@ template<class Table> const ConfigRoute *find(const Table &table, uint32_t param
     return found == table.end() ? nullptr : &found->route;
 }
 }
-ConfigRoute config_route(uint16_t protocol, uint32_t parameter) {
-    if (protocol != CAN && protocol != ISO15765) throw Error(ERR_NOT_SUPPORTED, "configuration is implemented for CAN and ISO15765 only");
-    // The vendor accepts J1962_PINS only on the *_PS protocol IDs, which this driver does not open.
-    if (parameter == cfg_j1962_pins) throw Error(ERR_FAILED, "J1962_PINS only valid for *_PS ProtocolIDs");
-    const ConfigRoute *route = protocol == CAN ? find(can_table, parameter) : find(iso_table, parameter);
+ConfigRoute config_route(uint32_t protocol, uint32_t parameter) {
+    if (!is_can_protocol(protocol) && !is_isotp_protocol(protocol))
+        throw Error(ERR_NOT_SUPPORTED, "configuration is implemented for CAN and ISO15765 only");
+    if (parameter == cfg_j1962_pins) {
+        if (!is_pin_switched_protocol(protocol))
+            throw Error(ERR_FAILED, "J1962_PINS only valid for *_PS ProtocolIDs");
+        return {Where::PinSelect, 0, true, 0, 0xffff, false};
+    }
+    const ConfigRoute *route = is_can_protocol(protocol) ? find(can_table, parameter) : find(iso_table, parameter);
     if (!route) throw Error(ERR_NOT_SUPPORTED, "configuration parameter not supported on this channel");
     return *route;
 }
 bool can_baud_supported(uint32_t rate) {
     return std::find(supported_rates.begin(), supported_rates.end(), rate) != supported_rates.end();
 }
-void config_validate_set(uint16_t protocol, uint32_t parameter, uint32_t value) {
+void config_validate_set(uint32_t protocol, uint32_t parameter, uint32_t value) {
     const auto route = config_route(protocol, parameter);
     if (!route.settable)
         throw Error(ERR_NOT_SUPPORTED, "this driver reads but does not change that parameter (electrical setting)");
+    if (parameter == cfg_j1962_pins) {
+        const uint32_t pin_hi = (value >> 8) & 0xffu;
+        const uint32_t pin_lo = value & 0xffu;
+        const auto valid_pin = [](uint32_t p) { return p >= 1 && p <= 15 && p != 4 && p != 5; };
+        if (value > 0xffffu || !valid_pin(pin_hi) || !valid_pin(pin_lo) || pin_hi == pin_lo)
+            throw Error(ERR_INVALID_IOCTL_VALUE, "invalid J1962 pin pair");
+        return;
+    }
     if (parameter == cfg_data_rate && !can_baud_supported(value))
         throw Error(ERR_INVALID_IOCTL_VALUE, "unsupported CAN bit rate");
     if (route.allow_ffff && value == 0xffff) return;

@@ -1178,3 +1178,20 @@ After the fix: 19/19 under ThreadSanitizer, 19/19 under ASan/UBSan, 19/19 in the
 patched bridge re-checked on the car (2458 frames/s, clean SIGTERM, exit 0) since the shutdown path is
 exactly what changed. The lesson is worth keeping: a skipped test reads as a pass in the summary line, so
 `vcan0` now exists on this machine as a systemd unit rather than being created by hand.
+
+## Pin-switched MS-CAN (2026-12-16)
+
+A Windows USB capture and live-vehicle test on a 2007 Volvo V70 P3 confirmed the wire behaviour of the
+pin-switched protocols (`CAN_PS = 0x8004`, `ISO15765_PS = 0x8005`) at `125000` bit/s on pins 3/11:
+
+- `ISO15765_PS` routes to channel node `0x1601` and `CAN_PS` routes to `0x1501` (`cOpenChannel` `0x06`
+  with `0x0001e848` = `125000` bit/s).
+- The vendor DLL opens `ISO15765` (`0x0601`, `500000` bit/s, `cSetPin` `6/14`) and opens `ISO15765_PS`
+  (`0x1601`) and `CAN_PS` (`0x1501`) concurrently without closing `0x0601`, then switches pins via
+  `cSetPin` (`0x12`) with payload `01 00 00 00 03 00 00 00 0b 00 00 00` (pins 3 and 11).
+- Flow-control (`cTableAddEntry` `0x0d`, table `2`, `ISO15765_FRAME_PAD`), `cOutboundData` (`0x08`),
+  `cInboundData` (`0x09`), and `cIndication` (`0x0a`, including `0x0601` TX done and `0x0e01`
+  adapter-generated flow-control `30 00 00`) behave identically on `0x1601` as on `0x0601`.
+- Verified live on Linux with both `libmongoose_j2534.so` (all 9 MS-CAN ECUs alongside 5 HS-CAN ECUs)
+  and `mongoose-socketcan --pins 3,11 --bitrate 125000 --transmit vcan0` (multi-frame UDS `0x22 F180` /
+  `0xF18C` on `0x720`/`0x728` and DTC read on `0x733`/`0x73B`).

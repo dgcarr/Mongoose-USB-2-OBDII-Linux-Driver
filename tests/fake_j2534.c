@@ -64,9 +64,14 @@ int32_t PassThruOpen(void *name, uint32_t *device) { (void)name; *device = 1; re
 int32_t PassThruClose(uint32_t device) { (void)device; return 0; }
 int32_t PassThruConnect(uint32_t device, uint32_t protocol, uint32_t flags, uint32_t baud, uint32_t *channel) {
     (void)device; (void)flags;
-    if (protocol != CAN || baud != 500000) return ERR_INVALID_BAUDRATE;
+    if ((protocol != CAN && protocol != CAN_PS) || (baud != 500000 && baud != 125000)) return ERR_INVALID_BAUDRATE;
     *channel = 2;
     return 0;
+}
+int32_t PassThruIoctl(uint32_t channel, uint32_t ioctl_id, void *input, void *output) {
+    (void)channel; (void)output;
+    if (ioctl_id == SET_CONFIG && input) return 0;
+    return ERR_NOT_SUPPORTED;
 }
 int32_t PassThruDisconnect(uint32_t channel) { (void)channel; return 0; }
 int32_t PassThruStartMsgFilter(uint32_t channel, uint32_t type, PASSTHRU_MSG *mask, PASSTHRU_MSG *pattern,

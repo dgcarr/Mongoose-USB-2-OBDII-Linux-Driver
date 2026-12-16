@@ -15,7 +15,8 @@ public:
     static constexpr size_t message_capacity = 256;
     // CAN keeps raw frames. ISO15765 runs them through IsoTpReassembler and queues whole
     // messages, because the adapter delivers segments with the PCI bytes intact.
-    explicit CanReceiver(uint16_t protocol = CAN) : protocol_(protocol) {}
+    explicit CanReceiver(uint32_t protocol = CAN) : protocol_(protocol) {}
+    uint32_t protocol() const { return protocol_; }
     void receive(std::span<const uint8_t> body);
     void stop(int32_t code, const std::string &reason);
     void read(PASSTHRU_MSG *messages, uint32_t requested, uint32_t &count, uint32_t timeout_ms);
@@ -61,7 +62,7 @@ private:
     };
     struct Message { uint32_t status, timestamp; Bytes data; uint32_t tx_flags = 0; };
     struct PendingTransmit { uint16_t sequence; uint32_t flags; Bytes message; TransmitCall call; };  // message: ID plus data
-    const uint16_t protocol_;
+    const uint32_t protocol_;
     IsoTpReassembler reassembler_;
     std::deque<Message> messages_;
     std::deque<PendingTransmit> pending_transmits_;
@@ -73,29 +74,31 @@ private:
     int32_t stopped_ = 0;
     std::string reason_;
 };
-Bytes can_pass_filter(const PASSTHRU_MSG &mask, const PASSTHRU_MSG &pattern, uint32_t channel_flags);
+Bytes can_pass_filter(const PASSTHRU_MSG &mask, const PASSTHRU_MSG &pattern, uint32_t channel_flags,
+                      uint32_t expected_protocol = CAN);
 // BLOCK_FILTER: the same body as a pass filter with table selector 1 and type byte 2, as the vendor
 // builder 1000e600 selects for its second filter kind. The pairing comes from that decompile; no
 // capture of a block filter existed until the Linux run recorded in docs/VALIDATION.md.
-Bytes can_block_filter(const PASSTHRU_MSG &mask, const PASSTHRU_MSG &pattern, uint32_t channel_flags);
+Bytes can_block_filter(const PASSTHRU_MSG &mask, const PASSTHRU_MSG &pattern, uint32_t channel_flags,
+                       uint32_t expected_protocol = CAN);
 // Wire table selectors: where a filter lives, and so which selector removes it.
 constexpr uint8_t table_pass = 0, table_block = 1, table_flow_control = 2, table_periodic = 4;
 // cOutboundData payload for one raw CAN frame; see PROTOCOL.md section 3 and
 // docs/WINDOWS-FINDINGS.md section D. timeout_ms is what the adapter is told, which is
 // not the same as how long the host waits for the command response.
-Bytes can_transmit(const PASSTHRU_MSG &message, uint32_t timeout_ms);
+Bytes can_transmit(const PASSTHRU_MSG &message, uint32_t timeout_ms, uint32_t expected_protocol = CAN);
 // cTableAddEntry payload for one periodic CAN message (table selector 4). Vendor sender 1000d220: u32
 // table selector, u32 interval in ms, u32 TxFlags, u8 size (ID plus data), then the ID and data as for a
 // transmit. J2534 allows 5..65535 ms; the message is checked as a transmit is.
-Bytes can_periodic(const PASSTHRU_MSG &message, uint32_t interval_ms);
+Bytes can_periodic(const PASSTHRU_MSG &message, uint32_t interval_ms, uint32_t expected_protocol = CAN);
 // ISO15765 flow-control filter, cTableAddEntry with table selector 2. Body layout from
 // the Windows D3 capture: the adapter matches the response ID and answers with flow
 // control to the request ID; it takes no mask, so a mask that does not cover the whole
 // 11-bit identifier is refused rather than silently widened.
 Bytes isotp_flow_control_filter(const PASSTHRU_MSG &mask, const PASSTHRU_MSG &pattern,
-                                const PASSTHRU_MSG &flow);
+                                const PASSTHRU_MSG &flow, uint32_t expected_protocol = ISO15765);
 // cOutboundData payload for one ISO15765 request. The message carries the CAN ID and
 // the service bytes only; the adapter adds the ISO-TP PCI byte (Windows capture E2) and
 // segments a message of up to 4095 bytes itself.
-Bytes isotp_transmit(const PASSTHRU_MSG &message, uint32_t timeout_ms);
+Bytes isotp_transmit(const PASSTHRU_MSG &message, uint32_t timeout_ms, uint32_t expected_protocol = ISO15765);
 }

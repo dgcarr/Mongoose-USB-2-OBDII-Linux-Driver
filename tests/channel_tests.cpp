@@ -1084,6 +1084,66 @@ void waiting_write(unsigned action) {
     if (action != 2) CHECK(PassThruClose(device) == (action == 3 ? ERR_DEVICE_NOT_CONNECTED : 0));
     script->finished();
 }
+// Pin-switched CAN_PS (0x8004, node 0x1501) and ISO15765_PS (0x8005, node 0x1601):
+// coexists with a standard CAN/ISO15765 channel, routes J1962_PINS through cSetPin (0x12),
+// rejects a second *_PS channel on the same hardware, and dispatches inbound frames per node.
+void pin_switched_channels() {
+    auto script = prepare();
+    // 1. Open standard CAN @ 500k (node 0x0501 + default pins 6/14)
+    script->connect();
+    // 2. Open CAN_PS @ 125k (node 0x1501, no initial 0x12 until SET_CONFIG(J1962_PINS))
+    script->add(6, unhex("0000000048e80100"), channel_node(CAN_PS));
+    // 3. SET_CONFIG(J1962_PINS, 0x030B) -> cSetPin (0x12) with pins 3/11 on node 0x1501
+    script->add(0x12, unhex("01000000030000000b000000"), channel_node(CAN_PS));
+    // 4. PassThruClose tears down both channels on their respective nodes, then opcode 5
+    script->disconnect();
+    script->add(7, {}, channel_node(CAN_PS));
+    script->add(5);
+
+    const auto device = open();
+    const auto hs = connect(device);
+    uint32_t ms = 0, clash = 99;
+    CHECK(PassThruConnect(device, CAN_PS, 0, 125000, &ms) == 0 && ms > hs);
+    // Standard + standard conflict, and *_PS + *_PS conflict on the same transceiver.
+    CHECK(PassThruConnect(device, ISO15765, 0, 500000, &clash) == ERR_CHANNEL_IN_USE && clash == 0);
+    CHECK(PassThruConnect(device, ISO15765_PS, 0, 125000, &clash) == ERR_CHANNEL_IN_USE && clash == 0);
+
+    // J1962_PINS rejected on standard CAN, accepted on CAN_PS.
+    SCONFIG pin_cfg{J1962_PINS, 0x030b};
+    SCONFIG_LIST list{1, &pin_cfg};
+    CHECK(PassThruIoctl(hs, SET_CONFIG, &list, nullptr) == ERR_FAILED);
+    CHECK(PassThruIoctl(ms, SET_CONFIG, &list, nullptr) == 0);
+    pin_cfg.Value = 0;
+    CHECK(PassThruIoctl(ms, GET_CONFIG, &list, nullptr) == 0 && pin_cfg.Value == 0x030bu);
+
+    // Inbound frames route strictly by source node (0x0501 -> hs, 0x1501 -> ms).
+    auto make_rx = [](uint16_t node, uint32_t can_id) {
+        Bytes body(28, 0);
+        put16(body, 2, node); put16(body, 4, 9); put16(body, 8, 1); put16(body, 22, 4);
+        body[24] = static_cast<uint8_t>(can_id >> 24);
+        body[25] = static_cast<uint8_t>(can_id >> 16);
+        body[26] = static_cast<uint8_t>(can_id >> 8);
+        body[27] = static_cast<uint8_t>(can_id);
+        return encode(body);
+    };
+    script->receive(make_rx(channel_node(CAN), 0x7e8));
+    script->receive(make_rx(channel_node(CAN_PS), 0x728));
+
+    PASSTHRU_MSG msg{}; uint32_t count = 1;
+    CHECK(PassThruReadMsgs(hs, &msg, &count, 0) == 0 && count == 1);
+    CHECK(msg.ProtocolID == CAN && msg.Data[2] == 0x07 && msg.Data[3] == 0xe8);
+    count = 1;
+    CHECK(PassThruReadMsgs(hs, &msg, &count, 0) == ERR_BUFFER_EMPTY && count == 0);
+
+    count = 1;
+    CHECK(PassThruReadMsgs(ms, &msg, &count, 0) == 0 && count == 1);
+    CHECK(msg.ProtocolID == CAN_PS && msg.Data[2] == 0x07 && msg.Data[3] == 0x28);
+    count = 1;
+    CHECK(PassThruReadMsgs(ms, &msg, &count, 0) == ERR_BUFFER_EMPTY && count == 0);
+
+    CHECK(PassThruClose(device) == 0);
+    script->finished();
+}
 }
 namespace mongoose {
 std::unique_ptr<Transport> open_transport(const Selector &, Trace) {
@@ -1107,7 +1167,7 @@ int main(int argc, char **argv) {
         ambiguous_command(Outcome::ShortWrite, false, ERR_FAILED);
         ambiguous_command(Outcome::Unplug, true, ERR_DEVICE_NOT_CONNECTED);
         ambiguous_command(Outcome::Timeout, true, ERR_TIMEOUT);
-        competing_connects(); independent_devices();
+        competing_connects(); independent_devices(); pin_switched_channels();
         for (bool disconnect_first : {false, true}) for (bool close_first : {false, true}) lifecycle_race(disconnect_first, close_first);
         std::cout << "capture-derived CAN lifecycle, transmit, failures, handles and concurrency passed\n";
     } catch (const std::exception &error) { std::cerr << error.what() << '\n'; return 1; }
